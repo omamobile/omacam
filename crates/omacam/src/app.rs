@@ -67,6 +67,11 @@ window.omacam, window.omacam viewfinder { background: black; }
   color: white; font-weight: bold; background: rgba(0,0,0,0.5);
   border-radius: 999px; padding: 6px 14px;
 }
+.status-close {
+  min-height: 36px; padding: 6px 18px; border-radius: 999px;
+  background: rgba(255,255,255,0.16); color: white; font-weight: bold;
+  box-shadow: none;
+}
 .zoom-indicator { font-size: 18px; }
 .lens-label { color: rgba(255,255,255,0.85); font-size: 12px; }
 .debug {
@@ -121,6 +126,37 @@ const EV_SHOWN: Duration = Duration::from_secs(4);
 const HIDE_AFTER: Duration = Duration::from_millis(1500);
 /// How long the window may lose focus before the cameras are let go.
 const UNFOCUSED_RELEASE: Duration = Duration::from_secs(10);
+/// How long "Waiting for cameras…" spins before offering to close.
+const NO_CAMERAS_AFTER: Duration = Duration::from_secs(10);
+
+fn no_cameras_timed_out(waiting_since: Option<Instant>, now: Instant) -> bool {
+    waiting_since.is_some_and(|since| now.saturating_duration_since(since) >= NO_CAMERAS_AFTER)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EscapeAction {
+    Ignore,
+    CloseProPanel,
+    CloseWindow,
+    GoHome,
+}
+
+fn escape_action(
+    recording: bool,
+    capturing: bool,
+    pro_panel_open: bool,
+    has_cameras: bool,
+) -> EscapeAction {
+    if recording || capturing {
+        EscapeAction::Ignore
+    } else if pro_panel_open {
+        EscapeAction::CloseProPanel
+    } else if !has_cameras {
+        EscapeAction::CloseWindow
+    } else {
+        EscapeAction::GoHome
+    }
+}
 
 enum Msg {
     Event(Event),
@@ -166,7 +202,10 @@ struct App {
     zoom_indicator: gtk::Label,
     lens_label: gtk::Label,
     status: gtk::Label,
+    spinner: gtk::Spinner,
+    close_button: gtk::Button,
     status_box: gtk::Box,
+    waiting_since: Cell<Option<Instant>>,
     shutter: gtk::Button,
     flip: gtk::Button,
     thumb: gtk::Button,
@@ -479,10 +518,22 @@ fn build(gtk_app: &adw::Application, cli: Cli) {
     let status = gtk::Label::new(Some("Starting the camera…"));
     let spinner = gtk::Spinner::new();
     spinner.set_spinning(true);
-    let status_box = gtk::Box::new(gtk::Orientation::Horizontal, 10);
-    status_box.add_css_class("status");
-    status_box.append(&spinner);
-    status_box.append(&status);
+    let status_row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+    status_row.add_css_class("status");
+    status_row.set_halign(gtk::Align::Center);
+    status_row.append(&spinner);
+    status_row.append(&status);
+    let close_button = gtk::Button::with_label("Close");
+    close_button.add_css_class("status-close");
+    close_button.set_halign(gtk::Align::Center);
+    close_button.set_visible(false);
+    {
+        let w = window.clone();
+        close_button.connect_clicked(move |_| w.close());
+    }
+    let status_box = gtk::Box::new(gtk::Orientation::Vertical, 12);
+    status_box.append(&status_row);
+    status_box.append(&close_button);
     status_box.set_halign(gtk::Align::Center);
     status_box.set_valign(gtk::Align::Center);
     status_box.set_can_target(false);
@@ -665,7 +716,10 @@ fn build(gtk_app: &adw::Application, cli: Cli) {
         zoom_indicator,
         lens_label,
         status,
+        spinner,
+        close_button,
         status_box,
+        waiting_since: Cell::new(None),
         shutter,
         flip,
         thumb,
@@ -1092,7 +1146,13 @@ impl App {
         });
         match crate::spawn_backend(&self.cli, sink) {
             Ok(b) => *self.backend.borrow_mut() = Some(b),
-            Err(e) => self.status.set_label(&format!("{e}")),
+            Err(e) => {
+                self.spinner.set_spinning(false);
+                self.spinner.set_visible(false);
+                self.status.set_label(&format!("{e}"));
+                self.close_button.set_visible(true);
+                self.status_box.set_can_target(true);
+            }
         }
     }
 
@@ -1180,10 +1240,30 @@ impl App {
                     .is_some_and(|c| c.has_cameras());
                 if has {
                     tracing::info!(count = cameras.len(), "cameras");
+                    self.waiting_since.set(None);
+                    self.close_button.set_visible(false);
+                    self.status_box.set_can_target(false);
+                    self.spinner.set_visible(true);
+                    self.spinner.set_spinning(true);
                     self.status.set_label("Starting the camera…");
                 } else {
                     tracing::info!("no cameras yet; waiting");
-                    self.status.set_label("Waiting for cameras…");
+                    if self.waiting_since.get().is_none() {
+                        self.waiting_since.set(Some(now));
+                    }
+                    if no_cameras_timed_out(self.waiting_since.get(), now) {
+                        self.spinner.set_spinning(false);
+                        self.spinner.set_visible(false);
+                        self.status.set_label("No cameras found yet");
+                        self.close_button.set_visible(true);
+                        self.status_box.set_can_target(true);
+                    } else {
+                        self.close_button.set_visible(false);
+                        self.status_box.set_can_target(false);
+                        self.spinner.set_visible(true);
+                        self.spinner.set_spinning(true);
+                        self.status.set_label("Waiting for cameras…");
+                    }
                     self.viewfinder.clear();
                     self.shown_camera.borrow_mut().take();
                 }
@@ -1284,6 +1364,9 @@ impl App {
             } else {
                 self.viewfinder.set_frame(tex, placement);
             }
+            self.waiting_since.set(None);
+            self.close_button.set_visible(false);
+            self.status_box.set_can_target(false);
             self.status_box.set_visible(false);
             *self.shown_camera.borrow_mut() = Some(camera);
             self.shown_size.set(size);
@@ -1955,6 +2038,37 @@ impl App {
             let Some(a) = a.upgrade() else {
                 return glib::Propagation::Proceed;
             };
+            if key == gdk::Key::Escape {
+                let (has_cameras, capturing) = a
+                    .controller
+                    .borrow()
+                    .as_ref()
+                    .map_or((false, false), |c| (c.has_cameras(), c.view().capturing));
+                let recording = a.recording.borrow().is_some();
+                let pro_panel_open = a
+                    .pro_panel
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|p| p.root.is_visible());
+                match escape_action(recording, capturing, pro_panel_open, has_cameras) {
+                    EscapeAction::Ignore => {}
+                    EscapeAction::CloseProPanel => {
+                        if a.pro_toggle.is_active() {
+                            a.pro_toggle.set_active(false);
+                        } else {
+                            a.set_pro(false);
+                        }
+                    }
+                    EscapeAction::CloseWindow => a.window.close(),
+                    EscapeAction::GoHome => {
+                        if let Err(e) = go_home() {
+                            tracing::debug!(error = %e, "omamobile-home");
+                            a.window.close();
+                        }
+                    }
+                }
+                return glib::Propagation::Stop;
+            }
             let volume = matches!(key, gdk::Key::AudioLowerVolume | gdk::Key::AudioRaiseVolume);
             if volume && a.settings.borrow().volume_shutter {
                 a.press_shutter();
@@ -2038,6 +2152,15 @@ impl App {
     }
 
     fn tick(self: &Rc<Self>) {
+        if no_cameras_timed_out(self.waiting_since.get(), Instant::now())
+            && !self.close_button.is_visible()
+        {
+            self.spinner.set_spinning(false);
+            self.spinner.set_visible(false);
+            self.status.set_label("No cameras found yet");
+            self.close_button.set_visible(true);
+            self.status_box.set_can_target(true);
+        }
         if let Some(out) = self.with_controller(|c| c.tick(Instant::now())) {
             let focus = self.controller.borrow().as_ref().is_some_and(|c| {
                 c.view().focus.is_some() || self.viewfinder.decor().ring.is_some()
@@ -2814,6 +2937,16 @@ fn encode_and_write(
     Ok((path, photo::thumbnail(&img)))
 }
 
+/// Return to the Omamobile home screen without leaving a zombie process.
+fn go_home() -> Result<(), glib::Error> {
+    let argv = [std::ffi::OsStr::new("omamobile-home")];
+    gio::Subprocess::newv(
+        &argv,
+        gio::SubprocessFlags::STDOUT_SILENCE | gio::SubprocessFlags::STDERR_SILENCE,
+    )
+    .map(|_| ())
+}
+
 /// The freedesktop camera shutter sound, through libcanberra's player, or
 /// PipeWire's or PulseAudio's player on the sound file. Fire and forget.
 fn play_shutter_sound() {
@@ -2929,4 +3062,68 @@ fn luma_histogram(px: &[u8], w: u32, h: u32, stride: u32, bins: usize) -> Vec<f3
     }
     let max = counts.iter().copied().max().unwrap_or(1).max(1) as f32;
     counts.into_iter().map(|c| c as f32 / max).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{escape_action, no_cameras_timed_out, EscapeAction, NO_CAMERAS_AFTER};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn no_cameras_timeout_boundary() {
+        let start = Instant::now();
+        assert!(!no_cameras_timed_out(None, start + NO_CAMERAS_AFTER));
+        assert!(!no_cameras_timed_out(
+            Some(start),
+            start + NO_CAMERAS_AFTER - Duration::from_millis(1)
+        ));
+        assert!(no_cameras_timed_out(Some(start), start + NO_CAMERAS_AFTER));
+        assert!(no_cameras_timed_out(
+            Some(start),
+            start + NO_CAMERAS_AFTER + Duration::from_secs(5)
+        ));
+    }
+
+    #[test]
+    fn escape_action_precedence() {
+        // Recording blocks Escape regardless of other state.
+        for capturing in [false, true] {
+            for pro_panel_open in [false, true] {
+                for has_cameras in [false, true] {
+                    assert_eq!(
+                        escape_action(true, capturing, pro_panel_open, has_cameras),
+                        EscapeAction::Ignore
+                    );
+                }
+            }
+        }
+        // Capturing (photo or burst) blocks Escape regardless of other state.
+        for pro_panel_open in [false, true] {
+            for has_cameras in [false, true] {
+                assert_eq!(
+                    escape_action(false, true, pro_panel_open, has_cameras),
+                    EscapeAction::Ignore
+                );
+            }
+        }
+        // Open Pro panel closes before navigating home or closing the window.
+        assert_eq!(
+            escape_action(false, false, true, true),
+            EscapeAction::CloseProPanel
+        );
+        assert_eq!(
+            escape_action(false, false, true, false),
+            EscapeAction::CloseProPanel
+        );
+        // No cameras closes the window directly.
+        assert_eq!(
+            escape_action(false, false, false, false),
+            EscapeAction::CloseWindow
+        );
+        // Idle with cameras goes home.
+        assert_eq!(
+            escape_action(false, false, false, true),
+            EscapeAction::GoHome
+        );
+    }
 }
