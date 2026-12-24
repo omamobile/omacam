@@ -68,6 +68,8 @@ const RAW_FORMATS: [(PixelFormat, (u8, u8)); 4] = [
     (libcamera::formats::SBGGR10_CSI2P, (1, 1)),
 ];
 const EINVAL: i32 = 22;
+/// The [`StartError::step`] of a size that needs a raw stream and got none.
+const NO_RAW_STREAM: &str = "raw stream beside the processed one";
 const ENOMEM: i32 = 12;
 
 /// A failed start, and the step that failed.
@@ -439,7 +441,12 @@ impl Worker {
             attempts.push((Some(f), req.buffers.min(2)));
         }
         let mut last = None;
+        // A size that had no raw stream it needs isn't tried again.
+        let mut no_raw_at = None;
         for (i, &(size, buffers)) in attempts.iter().enumerate() {
+            if no_raw_at == Some(size) {
+                continue;
+            }
             let fallback = i > 0;
             if fallback {
                 tracing::warn!(
@@ -454,6 +461,9 @@ impl Worker {
                 Ok(()) => {
                     let got = self.active.as_ref().map(|a| a.size);
                     let note = match (size == req.size, got) {
+                        (false, Some(g)) if no_raw_at.is_some() => Some(format!(
+                            "The camera gives no raw frames in the full mode: used {g} instead"
+                        )),
                         (false, Some(g)) => Some(format!(
                             "Not enough camera memory for the full mode: used {g} instead"
                         )),
@@ -471,6 +481,9 @@ impl Worker {
                         attempt = i + 1,
                         "start failed"
                     );
+                    if e.step == NO_RAW_STREAM {
+                        no_raw_at = Some(size);
+                    }
                     let retry = e.is_out_of_memory() || req.purpose == Purpose::Still;
                     if i == 0 && e.is_out_of_memory() {
                         // Let go of everything libcamera holds, then retry.
@@ -506,7 +519,14 @@ impl Worker {
         // A raw stream beside the processed one, where the camera gives one
         // at the processed frame's size in a format the raw merge reads;
         // otherwise the processed stream alone.
-        let mut want_raw = req.raw;
+        // A size that needs its raw frame (`raw_required`) is given up when
+        // there is none; the fallback sizes after it are plain stills.
+        let raw_only = req.raw_required && size_wanted == req.size;
+        let no_raw = || StartError {
+            step: NO_RAW_STREAM,
+            error: io::Error::other("no raw stream beside this mode"),
+        };
+        let mut want_raw = req.raw && (!req.raw_required || raw_only);
         let (mut cfgs, status, raw_layout) = loop {
             let roles: &[StreamRole] = if want_raw {
                 &[StreamRole::ViewFinder, StreamRole::Raw]
@@ -514,6 +534,9 @@ impl Worker {
                 &[StreamRole::ViewFinder]
             };
             let Some(mut cfgs) = cam.generate_configuration(roles) else {
+                if want_raw && raw_only {
+                    return Err(no_raw());
+                }
                 if want_raw {
                     want_raw = false;
                     continue;
@@ -553,6 +576,9 @@ impl Worker {
                 break (cfgs, status, None);
             }
             let layout = (!status.is_invalid()).then(|| raw_layout(&cfgs)).flatten();
+            if layout.is_none() && raw_only {
+                return Err(no_raw());
+            }
             if layout.is_none() {
                 tracing::warn!(
                     generation,
@@ -675,6 +701,17 @@ impl Worker {
             self.opts.exposure_hints,
             awb_modes,
         );
+        // Start where the lens was (the preview's focus, a still's or the
+        // preview's after one): a restarted stream otherwise starts the
+        // lens from its rest and the autofocus searches again. Continuous
+        // focus takes over from the first requeued request.
+        let lens_hint = controls
+            .lens_position
+            .filter(|_| controls.settings.is_none_or(|s| s.lens.is_auto()));
+        if let Some(p) = lens_hint {
+            let _ = start_controls.set(controls::AfMode::Manual);
+            let _ = start_controls.set(controls::LensPosition(p));
+        }
         cam.start(Some(&start_controls)).map_err(at("start"))?;
 
         let sensor_model = cam
@@ -694,7 +731,12 @@ impl Worker {
             awb_modes,
             lent: HashMap::new(),
             idle: Vec::new(),
-            pending_controls: None,
+            pending_controls: lens_hint
+                .filter(|_| controls.af_continuous)
+                .map(|_| Controls {
+                    af_continuous: true,
+                    ..Controls::default()
+                }),
             max_fps,
             raw,
             sensor_model,

@@ -22,7 +22,7 @@ echo "== spelling (US English)"
 # ColourTemperature, AnalogueGain, CentreWeighted), which stay as libcamera
 # spells them.
 british='colour|centre|centred|enterd|licence|\bgrey|cancelled|metre|analogue|behaviour|favourite|honour|neighbour|(normal|real|recogn|initial|optim|organ|minim|maxim|stabil|sanit|serial|summar|visual|prior|synchron|categor|emphas|special|util|custom|author|capital|standard)is(e|es|ed|ing|ation|ations)\b|judgement|artefact|whilst|catalogue'
-api='Colour(Gains|Temperature|CorrectionMatrix)|AnalogueGain|CentreWeighted'
+api='Colour(Gains|Temperature|CorrectionMatrix)|AnalogueGain|CentreWeighted|colour[RB]'
 if git ls-files -z -- ':!*.png' ':!*.jpg' ':!Cargo.lock' ':!scripts/check.sh' \
     | xargs -0 grep -nIiE "$british" \
     | grep -vE "$api" ; then

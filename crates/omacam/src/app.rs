@@ -2887,10 +2887,23 @@ fn encode_and_write(
     // The view's window of the frame (zoom, its center, the photo's
     // shape, upright as the phone is held in portrait), then turned as
     // the phone was held.
-    let window =
-        omacam_core::framing::frame_window(&p.transform, p.frame.size, opts.portrait_aspect);
-    let rect = photo::window_rect(raw.width, raw.height, window);
-    let img = photo::crop_window_and_rotate(&raw, rect, opts.turn)?;
+    let img = if let Some(developed) = photo::develop_quad_window(p, opts.portrait_aspect) {
+        // A quad-Bayer zoomed still: the window comes developed from raw.
+        let (data, width, height) = developed?;
+        let window = photo::Raw {
+            data: &data,
+            width,
+            height,
+            stride: width * 4,
+            layout: omacam_core::backend::PixelLayout::Xrgb8888,
+        };
+        photo::crop_window_and_rotate(&window, (0, 0, width, height), opts.turn)?
+    } else {
+        let window =
+            omacam_core::framing::frame_window(&p.transform, p.frame.size, opts.portrait_aspect);
+        let rect = photo::window_rect(raw.width, raw.height, window);
+        photo::crop_window_and_rotate(&raw, rect, opts.turn)?
+    };
     let mut img = photo::crop_to_aspect(img, opts.aspect);
     if opts.mirror {
         photo::mirror(&mut img);

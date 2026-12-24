@@ -23,6 +23,7 @@ mod finish;
 pub mod image;
 pub mod isp;
 mod merge;
+pub mod quad;
 pub mod raw;
 #[doc(hidden)]
 pub mod synth;
@@ -33,6 +34,7 @@ use rayon::prelude::*;
 pub use image::RgbImage;
 pub use isp::IspParams;
 pub use merge::MergeStats;
+pub use quad::develop_quad_bayer;
 pub use raw::RawQuads;
 
 use align::Pyramid;

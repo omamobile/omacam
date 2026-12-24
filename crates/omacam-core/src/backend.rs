@@ -279,6 +279,10 @@ pub struct StreamRequest {
     /// it at the processed frame's size ([`Frame::raw`]): a Night or HDR
     /// burst merges the raw frames.
     pub raw: bool,
+    /// `size` is no use without its raw frame (a quad-Bayer mode, which the
+    /// ISP can't debayer): where the camera gives no raw stream beside it,
+    /// go on to `fallbacks` instead of taking the processed frames alone.
+    pub raw_required: bool,
 }
 
 /// Autofocus states, as libcamera reports them.

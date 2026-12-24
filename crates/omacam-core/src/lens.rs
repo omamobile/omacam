@@ -43,6 +43,25 @@ pub struct Lens {
     pub focal_length_mm: Option<f64>,
     pub preview: Option<Size>,
     pub still: Option<Size>,
+    /// A larger still mode for zoomed photos (`zoom_still` in the table):
+    /// a sensor that bins its whole-picture still (the main camera's 12 MP
+    /// out of 50) gives a crop more real pixels from its unbinned mode.
+    /// Used for a single photo at or past `zoom_still_from` times this
+    /// lens's own field of view; bursts keep the binned still.
+    pub zoom_still: Option<Size>,
+    /// This lens's zoom (1 = its whole view) from which `zoom_still` is used.
+    pub zoom_still_from: f64,
+    /// `zoom_still` reads each 2x2 group of same-color pixels as it sits
+    /// (quad Bayer): the software ISP can't debayer it, so the photo is
+    /// taken from the raw frame and remosaiced (`zoom_still_quad_bayer`).
+    pub zoom_still_quad_bayer: bool,
+    /// A larger preview mode for a zoomed view (`zoom_preview` in the
+    /// table): a binned preview cropped 2x or 3x shows few real pixels
+    /// stretched over the screen. Streams at or past `zoom_preview_from`
+    /// times this lens's own field of view, at a lower frame rate.
+    pub zoom_preview: Option<Size>,
+    /// This lens's zoom (1 = its whole view) from which `zoom_preview` is used.
+    pub zoom_preview_from: f64,
     /// Table says it focuses, and the camera has autofocus.
     pub autofocus: bool,
     pub af_windows: bool,
@@ -147,6 +166,12 @@ struct LensEntry {
     base_iso: Option<f64>,
     preview: Option<[u32; 2]>,
     still: Option<[u32; 2]>,
+    zoom_still: Option<[u32; 2]>,
+    zoom_still_from: Option<f64>,
+    #[serde(default)]
+    zoom_still_quad_bayer: bool,
+    zoom_preview: Option<[u32; 2]>,
+    zoom_preview_from: Option<f64>,
     #[serde(default)]
     autofocus: bool,
     #[serde(default)]
@@ -194,6 +219,13 @@ pub const DEFAULT_MAX_ZOOM: f64 = 8.0;
 /// ISO at gain 1 when the table doesn't say: phone sensors are about
 /// 50 at their base gain.
 pub const DEFAULT_BASE_ISO: f64 = 50.0;
+/// A lens's own zoom from which its `zoom_still` is used when the table
+/// doesn't say: past 1.5 a crop of the binned still has under half its
+/// pixels, and the unbinned mode's crop has more.
+pub const DEFAULT_ZOOM_STILL_FROM: f64 = 1.5;
+/// A lens's own zoom from which its `zoom_preview` is used when the table
+/// doesn't say: the same point as the zoomed still.
+pub const DEFAULT_ZOOM_PREVIEW_FROM: f64 = DEFAULT_ZOOM_STILL_FROM;
 /// Highest digital zoom of the front camera.
 pub const FRONT_MAX_ZOOM: f64 = 4.0;
 
@@ -218,6 +250,22 @@ impl TableSpec {
             if !unit(e.axis, -1.0) || e.axis.is_some_and(|[a, b]| a < 0.0 || b < 0.0) {
                 return Err(TableError::Invalid(format!(
                     "{}: axis must be in [0, 1]",
+                    e.id
+                )));
+            }
+            if e.zoom_still_from
+                .is_some_and(|z| !(z.is_finite() && z >= 1.0))
+            {
+                return Err(TableError::Invalid(format!(
+                    "{}: zoom_still_from must be >= 1",
+                    e.id
+                )));
+            }
+            if e.zoom_preview_from
+                .is_some_and(|z| !(z.is_finite() && z >= 1.0))
+            {
+                return Err(TableError::Invalid(format!(
+                    "{}: zoom_preview_from must be >= 1",
                     e.id
                 )));
             }
@@ -295,6 +343,11 @@ impl TableSpec {
                     focal_length_mm: e.focal_length_mm,
                     preview: e.preview.map(|[w, h]| Size::new(w, h)),
                     still: e.still.map(|[w, h]| Size::new(w, h)),
+                    zoom_still: e.zoom_still.map(|[w, h]| Size::new(w, h)),
+                    zoom_still_from: e.zoom_still_from.unwrap_or(DEFAULT_ZOOM_STILL_FROM),
+                    zoom_still_quad_bayer: e.zoom_still_quad_bayer,
+                    zoom_preview: e.zoom_preview.map(|[w, h]| Size::new(w, h)),
+                    zoom_preview_from: e.zoom_preview_from.unwrap_or(DEFAULT_ZOOM_PREVIEW_FROM),
                     autofocus: e.autofocus && cam.autofocus,
                     af_windows: cam.af_windows,
                     crop_maximum: cam.crop_maximum,
@@ -335,6 +388,11 @@ impl TableSpec {
                 focal_length_mm: None,
                 preview: None,
                 still: None,
+                zoom_still: None,
+                zoom_still_from: DEFAULT_ZOOM_STILL_FROM,
+                zoom_still_quad_bayer: false,
+                zoom_preview: None,
+                zoom_preview_from: DEFAULT_ZOOM_PREVIEW_FROM,
                 autofocus: cam.autofocus,
                 af_windows: cam.af_windows,
                 crop_maximum: cam.crop_maximum,
@@ -500,7 +558,8 @@ mod tests {
         assert_eq!(main.still, Some(Size::new(4072, 3072)));
         assert_eq!(wide.preview, Some(Size::new(2008, 1512)));
         assert_eq!(wide.still, Some(Size::new(4024, 3024)));
-        assert!(!main.autofocus && !wide.autofocus);
+        // Only the main camera focuses (checked on the phone).
+        assert!(main.autofocus && !wide.autofocus);
 
         let only_main = spec.resolve(&cams[1..]);
         assert_eq!(only_main.lenses().len(), 1);

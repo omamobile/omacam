@@ -24,6 +24,9 @@ pub struct Target {
     /// lens table's indices change when cameras come and go.
     pub camera: String,
     pub purpose: Purpose,
+    /// The stream size asked for, where the purpose alone doesn't fix it
+    /// (a zoomed preview's larger mode). Another size is another stream.
+    pub size: Option<crate::backend::Size>,
     /// Start values (exposure hints, autofocus mode). Not part of identity.
     pub controls: Controls,
 }
@@ -34,16 +37,19 @@ impl Target {
             lens,
             camera: format!("lens{lens}"),
             purpose,
+            size: None,
             controls: Controls::default(),
         }
     }
 
     fn same_stream(&self, other: &Target) -> bool {
-        self.camera == other.camera && self.purpose == other.purpose
+        self.camera == other.camera && self.purpose == other.purpose && self.size == other.size
     }
 }
 
 /// What the machine asks of the backend.
+// A few actions per lens switch, handed straight on: not worth a box.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
     /// Start `target` as stream `generation`. Starting stops any other

@@ -1,7 +1,7 @@
 # Lens table for the Google Pixel 9 Pro XL (komodo, zumapro) running
 # Omamobile, in the same format as data/cheetah.toml, which explains every
-# field. Chosen when the device tree says google,zumapro-komodo. Only the
-# main and ultrawide cameras are listed.
+# field. Chosen when the device tree says google,zumapro-komodo. The
+# front and telephoto cameras show up only when their sensors bind.
 #
 # zoom: nominal labels, not yet derived from fields of view.
 # preview/still: half-size sensor modes for preview and full resolution for
@@ -10,7 +10,8 @@
 # rotation: left out, to use the camera stack's Rotation property.
 # f_number, focal_length_35mm, focal_length_mm: left out; the optics are not
 #   yet sourced.
-# autofocus: off until validated.
+# autofocus: the main camera's AK7375 (checked on the phone); the others
+#   are fixed focus for now.
 
 device = "komodo"
 max_zoom = 8.0
@@ -22,7 +23,15 @@ id = "/base/soc/usi@108c00c0/i2c@108c0000/camera@3d"
 zoom = 1.0
 preview = [2024, 1536]
 still = [4072, 3072]
-autofocus = false
+# Contrast autofocus through the AK7375 (checked on the phone 12-21).
+autofocus = true
+# The S5KGNK's unbinned 50 MP mode (needs its data file's 8160x6144 mode),
+# quad Bayer: 2x and past are cropped from it.
+zoom_still = [8160, 6144]
+zoom_still_quad_bayer = true
+# The binned preview runs at 30 fps; from 1.5x the 12 MP mode (about
+# 19 fps), so a 2x or 3x view isn't a few real pixels stretched.
+zoom_preview = [4072, 3072]
 
 [[lens]]
 role = "ultrawide"
@@ -31,4 +40,24 @@ id = "/base/soc/usi@108900c0/i2c@10890000/camera@1a"
 zoom = 0.5
 preview = [2008, 1512]
 still = [4024, 3024]
+autofocus = false
+
+# These two paths are only returned when the corresponding sensor and
+# receiver are bound. Never infer a telephoto from another IMX858.
+[[lens]]
+role = "front"
+name = "Front"
+id = "/base/soc/usi@108a00c0/i2c@108a0000/camera@1a"
+zoom = 1.0
+autofocus = false
+mirror = true
+# The device tree gives the front sensor no rotation yet; checked on the
+# phone: 270 stands a selfie upright.
+rotation = 270
+
+[[lens]]
+role = "tele"
+name = "Telephoto"
+id = "/base/soc/usi@108800c0/i2c@10880000/camera@33"
+zoom = 5.0
 autofocus = false

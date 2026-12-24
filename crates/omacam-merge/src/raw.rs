@@ -225,6 +225,7 @@ mod tests {
             contrast_exp: 1.0,
             look: Default::default(),
             detail: Default::default(),
+            shading: None,
         };
         // One quad (first red at (0, 0)): a bright red-orange.
         let q = [700.0, 300.0, 300.0, 150.0];

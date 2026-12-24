@@ -282,6 +282,22 @@ const TUNING_DIRS: [&str; 2] = [
     "/usr/share/libcamera/ipa/simple",
 ];
 
+/// The tuning files libcamera's simple pipeline tries for a camera, in
+/// order (Omamobile's libcamera looks for a camera's own tuning file
+/// first): the model and the last two components of the camera's id, its
+/// bus and address, then the model alone.
+fn tuning_names(model: &str, id: &str) -> Vec<String> {
+    let parts: Vec<&str> = id.rsplit('/').take(2).collect();
+    let mut names = Vec::new();
+    if let [leaf, bus] = parts[..] {
+        if !bus.is_empty() {
+            names.push(format!("{model}-{bus}-{leaf}.yaml"));
+        }
+    }
+    names.push(format!("{model}.yaml"));
+    names
+}
+
 /// The ISP's finish for a raw burst, from a frame's metadata and the
 /// sensor's tuning file (the look and the detail base values).
 fn raw_finish(
@@ -294,9 +310,11 @@ fn raw_finish(
         .sensor_model
         .as_deref()
         .and_then(|m| {
-            TUNING_DIRS
-                .iter()
-                .find_map(|d| std::fs::read_to_string(format!("{d}/{m}.yaml")).ok())
+            tuning_names(m, &p.lens.id).into_iter().find_map(|name| {
+                TUNING_DIRS
+                    .iter()
+                    .find_map(|d| std::fs::read_to_string(format!("{d}/{name}")).ok())
+            })
         })
         .map(|t| Tuning::parse(&t))
         .unwrap_or_else(|| {
@@ -321,7 +339,71 @@ fn raw_finish(
         contrast_exp: contrast_exp(isp.contrast.unwrap_or(1.0)),
         look: tuning.look,
         detail: Detail::for_gain(tuning.detail, isp.sharpness.unwrap_or(1.0), gain),
+        // The raw frames are whole frames (a quad-Bayer still's window
+        // sets its own place).
+        shading: tuning
+            .shading
+            .map(|s| s.at((0, 0), (raw.size.width as usize, raw.size.height as usize))),
     }
+}
+
+/// A zoomed still in a quad-Bayer mode (the lens's `zoom_still`, see
+/// [`omacam_core::lens::Lens::zoom_still_quad_bayer`]): the view's window
+/// of its raw frame, remosaiced and finished as the ISP would, as XRGB8888
+/// pixels with their width and height. None for any other picture.
+pub fn develop_quad_window(
+    p: &omacam_core::controller::Picture,
+    portrait_aspect: Option<f64>,
+) -> Option<Result<(Vec<u8>, u32, u32)>> {
+    let raw = p.frame.raw.as_ref()?;
+    if !p.lens.zoom_still_quad_bayer || Some(raw.size) != p.lens.zoom_still {
+        return None;
+    }
+    let started = std::time::Instant::now();
+    let window = omacam_core::framing::frame_window(&p.transform, raw.size, portrait_aspect);
+    let (x, y, w, h) = window_rect(raw.size.width, raw.size.height, window);
+    let finish = omacam_merge::RawFinish {
+        isp: raw_finish(p, raw),
+        first_red: (raw.first_red.0 as usize, raw.first_red.1 as usize),
+        // The preview's digital gain, which the ISP would have added.
+        gain: p.frame.meta.digital_gain.unwrap_or(1.0).max(1.0),
+    };
+    // A Picture isn't Sync: only the raw bytes go to the threads.
+    let (data, size, stride) = (&raw.data, raw.size, raw.stride as usize);
+    let developed = merge_pool().and_then(|pool| {
+        pool.install(|| {
+            let image = omacam_merge::develop_quad_bayer(
+                data,
+                size.width as usize,
+                size.height as usize,
+                stride,
+                (x as usize, y as usize, w as usize, h as usize),
+                &finish,
+            )?;
+            Ok(xrgb(&image))
+        })
+    });
+    tracing::info!(
+        "developed {w}x{h} of a {}x{} quad-Bayer frame in {} ms",
+        size.width,
+        size.height,
+        started.elapsed().as_millis()
+    );
+    Some(developed.map(|d| (d, w, h)))
+}
+
+/// RGB to XRGB8888 (B, G, R, X in memory).
+fn xrgb(image: &omacam_merge::RgbImage) -> Vec<u8> {
+    use rayon::prelude::*;
+    let mut data = vec![0u8; image.data.len() / 3 * 4];
+    data.par_chunks_mut(4 * 4096)
+        .zip(image.data.par_chunks(3 * 4096))
+        .for_each(|(o, p)| {
+            for (o, p) in o.chunks_exact_mut(4).zip(p.chunks_exact(3)) {
+                o.copy_from_slice(&[p[2], p[1], p[0], 255]);
+            }
+        });
+    data
 }
 
 /// The burst's raw frames as quads, if every frame has one and they match.
@@ -444,16 +526,7 @@ fn picture_from(
     mut picture: omacam_core::controller::Picture,
     image: &omacam_merge::RgbImage,
 ) -> omacam_core::controller::Picture {
-    use rayon::prelude::*;
-    // XRGB8888 in memory is B, G, R, X.
-    let mut data = vec![0u8; image.data.len() / 3 * 4];
-    data.par_chunks_mut(4 * 4096)
-        .zip(image.data.par_chunks(3 * 4096))
-        .for_each(|(o, p)| {
-            for (o, p) in o.chunks_exact_mut(4).zip(p.chunks_exact(3)) {
-                o.copy_from_slice(&[p[2], p[1], p[0], 255]);
-            }
-        });
+    let data = xrgb(image);
     picture.frame.stride = image.width as u32 * 4;
     picture.frame.layout = PixelLayout::Xrgb8888;
     picture.frame.data = omacam_core::backend::FrameData::Memory(data);
@@ -464,6 +537,15 @@ fn picture_from(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tuning_names_try_the_camera_first() {
+        assert_eq!(
+            tuning_names("imx858", "/base/soc/usi@108800c0/i2c@10880000/camera@33"),
+            ["imx858-i2c@10880000-camera@33.yaml", "imx858.yaml"]
+        );
+        assert_eq!(tuning_names("imx858", "usb-cam"), ["imx858.yaml"]);
+    }
 
     #[test]
     fn crop_width_keeps_the_left_columns() {

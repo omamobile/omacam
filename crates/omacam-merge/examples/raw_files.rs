@@ -9,6 +9,10 @@
 //! `raw_files merge plain|night|hdr|hdr15 TUNING AWB_R AWB_B GAIN RAW_GAIN OUT RAW...`
 //!   merges the raw frames, finishes them and writes OUT as a PPM picture.
 //!
+//! `raw_files quad TUNING AWB_R AWB_B GAIN OUT RAW WIDTH HEIGHT STRIDE ZOOM`
+//!   develops the centered 1/ZOOM window of a quad-Bayer frame (the main
+//!   camera's 8160x6144) and writes it as a PPM picture.
+//!
 //! The color matrix, saturation and contrast are the camera's metadata for
 //! these captures (`cam --metadata`).
 
@@ -17,7 +21,7 @@ use std::io::Write;
 use std::time::Instant;
 
 use omacam_merge::isp::{self, contrast_exp, with_saturation, Detail, IspParams, Mosaic, Tuning};
-use omacam_merge::{merge_raw_burst, MergeParams, RawFinish, RawQuads};
+use omacam_merge::{develop_quad_bayer, merge_raw_burst, MergeParams, RawFinish, RawQuads};
 
 const W: usize = 4080;
 const H: usize = 3072;
@@ -39,6 +43,7 @@ fn params(tuning: &str, awb_r: f32, awb_b: f32, gain: f32) -> IspParams {
         contrast_exp: contrast_exp(1.2),
         look: t.look,
         detail: Detail::for_gain(t.detail, 1.0, gain),
+        shading: t.shading.map(|s| s.at((0, 0), (W, H))),
     }
 }
 
@@ -144,6 +149,31 @@ fn main() {
             let mut file = fs::File::create(&a[7]).unwrap();
             write!(file, "P6\n{} {}\n255\n", out.image.width, out.image.height).unwrap();
             file.write_all(&out.image.data).unwrap();
+        }
+        "quad" => {
+            let fin = RawFinish {
+                isp: params(&a[1], f(2), f(3), f(4)),
+                first_red: FIRST_RED,
+                gain: 1.0,
+            };
+            let u = |i: usize| a[i].parse::<usize>().unwrap();
+            let (w, h, stride) = (u(7), u(8), u(9));
+            let zoom = f(10) as f64;
+            let (cw, ch) = ((w as f64 / zoom) as usize, (h as f64 / zoom) as usize);
+            let rect = ((w - cw) / 2, (h - ch) / 2, cw, ch);
+            let bytes = fs::read(&a[6]).unwrap_or_else(|e| panic!("{}: {e}", a[6]));
+            let t = Instant::now();
+            let img = develop_quad_bayer(&bytes, w, h, stride, rect, &fin).unwrap();
+            println!(
+                "{}x{} of {w}x{h} in {:.2} s on {} threads",
+                img.width,
+                img.height,
+                t.elapsed().as_secs_f32(),
+                rayon::current_num_threads()
+            );
+            let mut file = fs::File::create(&a[5]).unwrap();
+            write!(file, "P6\n{} {}\n255\n", img.width, img.height).unwrap();
+            file.write_all(&img.data).unwrap();
         }
         m => panic!("unknown mode {m}"),
     }

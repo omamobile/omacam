@@ -165,6 +165,9 @@ enum State {
         last_gains: Option<[f32; 2]>,
         /// When the still stream's first frame arrived.
         first: Option<Instant>,
+        /// The still runs at the preview's exposure, gain and color, set
+        /// by hand ([`CaptureController::hold_still`]).
+        held: bool,
     },
     /// Waiting for the camera to apply the burst's exposure.
     BurstApply {
@@ -306,8 +309,19 @@ impl CaptureController {
             deadline: now + STILL_TIMEOUT,
             last_gains: None,
             first: None,
+            held: false,
         };
         Step::StartStill(self.locked.clone())
+    }
+
+    /// The still just started holds the preview's exposure, gain and color
+    /// by hand (a mode whose own statistics mislead the ISP, as a quad-Bayer
+    /// one does its white balance): its first frame that shows them is
+    /// kept, with no wait for the AE.
+    pub fn hold_still(&mut self) {
+        if let State::Still { held, .. } = &mut self.state {
+            *held = true;
+        }
     }
 
     /// A frame from the preview stream.
@@ -349,6 +363,7 @@ impl CaptureController {
             seen,
             last_gains,
             first,
+            held,
             ..
         } = &mut self.state
         else {
@@ -356,9 +371,12 @@ impl CaptureController {
         };
         *seen += 1;
         let seen = *seen;
+        let held = *held;
         let elapsed = now.saturating_duration_since(*first.get_or_insert(now));
         let previous = std::mem::replace(last_gains, meta.color_gains);
-        if seen <= MIN_DISCARD {
+        // A held still's frames say whether they have its settings; others
+        // drop the first few, which may still have the old ones.
+        if seen <= MIN_DISCARD && !held {
             return Step::Discard;
         }
         let close = |a: [f32; 2], b: [f32; 2], within: f64| {
@@ -373,12 +391,26 @@ impl CaptureController {
             // The camera reports no gains: nothing to wait for.
             (None, _, _) => true,
         };
-        let settled = match meta.ae_state {
-            // libcamera 4.10 says when its AE has converged (also when it
-            // sits at a limit).
-            Some(state) => state == AeState::Converged && color,
-            // Older: a fixed wait, by frames and by time.
-            None => seen > FIXED_DISCARD && elapsed >= SETTLE_MIN,
+        let near = |got: Option<f64>, want: Option<f64>| match (got, want) {
+            (Some(g), Some(w)) => w > 0.0 && ((g - w) / w).abs() <= BURST_WITHIN,
+            _ => true,
+        };
+        let settled = if held {
+            near(
+                meta.exposure_us.map(f64::from),
+                self.locked.exposure_us.map(f64::from),
+            ) && near(
+                meta.analog_gain.map(f64::from),
+                self.locked.analog_gain.map(f64::from),
+            ) && color
+        } else {
+            match meta.ae_state {
+                // libcamera 4.10 says when its AE has converged (also when it
+                // sits at a limit).
+                Some(state) => state == AeState::Converged && color,
+                // Older: a fixed wait, by frames and by time.
+                None => seen > FIXED_DISCARD && elapsed >= SETTLE_MIN,
+            }
         };
         let out_of_time = (seen > MAX_DISCARD && elapsed >= SETTLE_MIN) || elapsed >= SETTLE_MAX;
         if !(settled || out_of_time) {
