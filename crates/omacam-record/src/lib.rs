@@ -361,6 +361,33 @@ struct Timing {
     frames: u64,
 }
 
+/// Timestamped video frames reaching the muxer, after both leaky queues.
+#[derive(Default)]
+struct Encoded {
+    frames: u64,
+    range: Option<(gst::ClockTime, gst::ClockTime)>,
+}
+
+impl Encoded {
+    fn count(&mut self, pts: gst::ClockTime) {
+        self.frames += 1;
+        let (first, last) = self.range.unwrap_or((pts, pts));
+        self.range = Some((first.min(pts), last.max(pts)));
+    }
+
+    fn span(&self) -> gst::ClockTime {
+        self.range.map_or(gst::ClockTime::ZERO, |(a, b)| b - a)
+    }
+
+    fn fps(&self) -> f64 {
+        let ns = self.span().nseconds();
+        if ns == 0 {
+            return 0.0;
+        }
+        (self.frames - 1) as f64 * 1e9 / ns as f64
+    }
+}
+
 /// The cameras' frames on their way to the crop: every input seen, which
 /// one frames are pushed for, the view, and each frame in flight with the
 /// input and shift it was pushed with (the crop is set per frame, in the
@@ -392,6 +419,7 @@ struct Inner {
     audio_out: Option<gst::Pad>,
     config: Config,
     timing: std::sync::Mutex<Timing>,
+    encoded: std::sync::Mutex<Encoded>,
     feed: std::sync::Mutex<Feed>,
 }
 
@@ -561,8 +589,21 @@ impl Recorder {
             audio_out,
             config,
             timing: std::sync::Mutex::new(Timing::default()),
+            encoded: std::sync::Mutex::new(Encoded::default()),
             feed: std::sync::Mutex::new(feed),
         });
+        // Each encoded buffer is a video frame. Skip untimed headers.
+        let weak = std::sync::Arc::downgrade(&inner);
+        inner
+            .video_out
+            .add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+                if let (Some(inner), Some(pts)) =
+                    (weak.upgrade(), info.buffer().and_then(|b| b.pts()))
+                {
+                    inner.encoded.lock().unwrap().count(pts);
+                }
+                gst::PadProbeReturn::Ok
+            });
         // Each frame's crop is set as it reaches the crop: a caps change
         // (another camera) first, so the crop fits the new size before
         // videocrop takes the caps, then each buffer by its timestamp.
@@ -680,6 +721,7 @@ impl Recorder {
         &self.inner.config
     }
 
+    /// Frames submitted to the pipeline, including any dropped under load.
     pub fn frames(&self) -> u64 {
         self.inner.timing.lock().unwrap().frames
     }
@@ -709,7 +751,8 @@ impl Recorder {
         let inner = &self.inner;
         {
             let mut t = inner.timing.lock().unwrap();
-            t.end = t.last;
+            // Close the tap even if stop won the race with the first frame.
+            t.end = Some(t.last.unwrap_or(gst::ClockTime::ZERO));
         }
         let _ = inner.src.end_of_stream();
         // The audio source needs its own end of stream.
@@ -729,16 +772,21 @@ impl Recorder {
             None => result = Err(Error::Pipeline("the file wasn't finished in 10 s".into())),
         }
         inner.pipeline.set_state(gst::State::Null)?;
-        let t = inner.timing.lock().unwrap();
-        let span = match (t.first, t.last) {
-            (Some(a), Some(b)) => b.saturating_sub(a).mseconds(),
-            _ => 0,
-        };
-        let fps = if span > 0 {
-            (t.frames.saturating_sub(1)) as f64 * 1000.0 / span as f64
-        } else {
-            0.0
-        };
+        // EOS also succeeds when the queues dropped every frame. A file
+        // without a video frame has nothing to recover (at most a moment
+        // of sound): remove it, and never tag it or offer it as saved.
+        if result.is_ok() && inner.encoded.lock().unwrap().frames == 0 {
+            if let Err(e) = std::fs::remove_file(&inner.config.path) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    tracing::warn!(
+                        path = %inner.config.path.display(),
+                        error = %e,
+                        "couldn't remove a recording with no video frames"
+                    );
+                }
+            }
+            return Err(Error::Pipeline("no video frames reached the muxer".into()));
+        }
         if let (Ok(()), Some(l), "mp4") = (
             &result,
             inner.config.location,
@@ -749,11 +797,14 @@ impl Recorder {
             }
         }
         result.map(|()| {
+            let submitted = self.frames();
+            let output = inner.encoded.lock().unwrap();
             tracing::info!(
                 path = %inner.config.path.display(),
-                frames = t.frames,
-                ms = span,
-                fps = format!("{fps:.1}"),
+                frames = output.frames,
+                submitted,
+                ms = output.span().mseconds(),
+                fps = format!("{:.1}", output.fps()),
                 "recording saved"
             );
             inner.config.path.clone()
@@ -880,6 +931,11 @@ impl Tap {
             let b = buffer.get_mut().expect("a new buffer");
             b.set_pts(now);
             b.set_dts(now);
+            // mp4mux uses the next timestamp for earlier samples. The last
+            // sample needs a duration of its own or readers can skip it.
+            if inner.config.fps > 0 {
+                b.set_duration(gst::ClockTime::SECOND / u64::from(inner.config.fps));
+            }
         }
         inner
             .src
@@ -1231,14 +1287,10 @@ mod tests {
             }
             out
         };
-        let (tx, rx) = std::sync::mpsc::channel();
-        if let Some(a) = a {
-            std::thread::spawn(move || {
-                let _ = tx.send(pts(&a));
-            });
-        }
+        let audio = a.map(|a| std::thread::spawn(move || pts(&a)));
         let video: Vec<f64> = pts(&v).into_iter().map(|(t, _)| t).collect();
-        let sound = rx.recv().ok().map(|s| {
+        let sound = audio.map(|thread| {
+            let s = thread.join().unwrap();
             let gaps = s
                 .windows(2)
                 .filter(|w| w[1].0 - (w[0].0 + w[0].1) > 0.03)
@@ -1247,6 +1299,125 @@ mod tests {
         });
         p.set_state(gst::State::Null).unwrap();
         (video, sound)
+    }
+
+    #[test]
+    fn saved_frames_match_the_mp4_after_drops() {
+        init().unwrap();
+        let Some(codec) = best_codec().filter(|c| c.extension() == "mp4") else {
+            eprintln!("skipped: no MP4 encoder here");
+            return;
+        };
+        let path = std::env::temp_dir().join(format!("omacam-drops-{}.mp4", std::process::id()));
+        let rec = Recorder::start(Config {
+            path,
+            codec,
+            input: input(320, 240),
+            out_width: 320,
+            out_height: 180,
+            fps: 30,
+            rotation: 0,
+            created: None,
+            location: None,
+            audio: Audio::None,
+        })
+        .unwrap();
+        // Force a loss before encoding, independent of the machine's speed.
+        let drop_next = std::sync::atomic::AtomicBool::new(false);
+        let pad = rec.inner.crop.static_pad("src").unwrap();
+        pad.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+            if !drop_next.fetch_xor(true, std::sync::atomic::Ordering::Relaxed) {
+                gst::PadProbeReturn::Ok
+            } else {
+                gst::PadProbeReturn::Drop
+            }
+        });
+        for i in 0..12 {
+            rec.push(vec![i; 320 * 240 * 4]).unwrap();
+            std::thread::sleep(Duration::from_millis(33));
+        }
+        let submitted = rec.frames();
+        let inner = rec.inner.clone();
+        let saved = rec.stop().unwrap();
+        let (video, _) = read_back(&saved, false);
+        std::fs::remove_file(saved).unwrap();
+        assert!(video.len() >= 2 && video.len() < submitted as usize);
+        let output = inner.encoded.lock().unwrap();
+        assert_eq!(output.frames, video.len() as u64);
+        let fps = (video.len() - 1) as f64 / (video.last().unwrap() - video[0]);
+        assert!((output.fps() - fps).abs() < 0.1);
+    }
+
+    #[test]
+    fn saving_requires_at_least_one_encoded_frame() {
+        init().unwrap();
+        let Some(codec) = best_codec() else {
+            eprintln!("skipped: no video encoder here");
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("omacam-empty-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (submitted, keep_first) in [(0, false), (3, false), (3, true)] {
+            let path = next_path(&dir, "short", codec.extension());
+            let rec = Recorder::start(Config {
+                path: path.clone(),
+                codec,
+                input: input(320, 240),
+                out_width: 320,
+                out_height: 180,
+                fps: 30,
+                rotation: 0,
+                created: None,
+                location: None,
+                audio: Audio::None,
+            })
+            .unwrap();
+            let keep = std::sync::atomic::AtomicBool::new(keep_first);
+            let pad = rec.inner.crop.static_pad("src").unwrap();
+            pad.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+                if keep.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                    gst::PadProbeReturn::Ok
+                } else {
+                    gst::PadProbeReturn::Drop
+                }
+            });
+            for _ in 0..submitted {
+                rec.push(vec![0u8; 320 * 240 * 4]).unwrap();
+                std::thread::sleep(Duration::from_millis(33));
+            }
+            assert_eq!(rec.frames() > 0, submitted > 0);
+            let inner = rec.inner.clone();
+            let result = rec.stop();
+            assert!(inner.timing.lock().unwrap().end.is_some());
+            assert_eq!(inner.encoded.lock().unwrap().frames, u64::from(keep_first));
+            if keep_first {
+                let saved = result.unwrap();
+                if codec.extension() == "mp4" {
+                    assert_eq!(read_back(&saved, false).0.len(), 1);
+                }
+            } else {
+                assert!(
+                    result.is_err(),
+                    "reported a saved file without video frames"
+                );
+                assert!(!path.exists(), "left a file without video frames");
+            }
+            if path.exists() {
+                std::fs::remove_file(&path).unwrap();
+            }
+        }
+        std::fs::remove_dir(&dir).unwrap();
+    }
+
+    #[test]
+    fn encoded_rate_needs_two_distinct_timestamps() {
+        let mut output = Encoded::default();
+        assert_eq!(output.fps(), 0.0);
+        output.count(gst::ClockTime::from_mseconds(150));
+        assert_eq!(output.fps(), 0.0);
+        output.count(gst::ClockTime::from_mseconds(100));
+        output.count(gst::ClockTime::from_mseconds(125));
+        assert_eq!(output.fps(), 40.0);
     }
 
     /// Encode a second of synthetic frames (with a test tone when the
