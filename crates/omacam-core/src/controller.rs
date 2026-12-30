@@ -22,6 +22,7 @@ pub const RETRY_AFTER: Duration = Duration::from_secs(2);
 
 /// Preset zoom buttons, as CAMERA-APP-PLAN §3.4 has them. A preset just
 /// above the widest lens (0.5 over 0.45) snaps to that lens's full view.
+/// So does 0.5 where the widest lens does not reach it (0.68).
 pub const BACK_PRESETS: [f64; 4] = [0.5, 1.0, 2.0, 5.0];
 pub const FRONT_PRESETS: [f64; 2] = [1.0, 2.0];
 
@@ -359,9 +360,12 @@ impl Controller {
             presets: presets
                 .iter()
                 .copied()
-                .filter(|&p| p >= min_zoom - 0.06 && p <= max_zoom)
+                .filter(|&p| {
+                    p <= max_zoom && (p >= min_zoom - 0.06 || (p < 1.0 && min_zoom < 0.95))
+                })
                 // The ".5" button is the widest lens's whole view (0.45x on
-                // the Pixel 7 Pro), as stock's is, not a crop of it.
+                // the Pixel 7 Pro, 0.68x on the Edge 50 Fusion), as stock's
+                // is, not a crop of it.
                 .map(|p| {
                     if p < 1.0 && p - min_zoom < 0.1 {
                         min_zoom
@@ -1684,6 +1688,36 @@ mirror = true
         open(&mut c, now);
         let half = c.view().presets[0];
         c.set_zoom(half, ZoomSource::Preset, now);
+        assert_eq!(c.transform("uw").unwrap().scale, 1.0);
+    }
+
+    #[test]
+    fn an_ultrawide_that_does_not_reach_half_has_a_button() {
+        let now = Instant::now();
+        let s = TableSpec::parse(
+            r#"
+max_zoom = 4.0
+[[lens]]
+role = "main"
+id = "main"
+zoom = 1.0
+f_number = 1.8
+preview = [2048, 1536]
+still = [4096, 3072]
+[[lens]]
+role = "ultrawide"
+id = "uw"
+zoom = 0.68
+f_number = 2.2
+preview = [2104, 1560]
+still = [4208, 3120]
+"#,
+        )
+        .unwrap();
+        let mut c = Controller::new(&s, &cameras(), Options::default());
+        open(&mut c, now);
+        assert_eq!(c.view().presets, vec![0.68, 1.0, 2.0]);
+        c.set_zoom(0.68, ZoomSource::Preset, now);
         assert_eq!(c.transform("uw").unwrap().scale, 1.0);
     }
 
