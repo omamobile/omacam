@@ -76,6 +76,30 @@ pub fn follow_omarchy_theme() -> Option<gio::FileMonitor> {
     Some(monitor)
 }
 
+/// Every themed icon the app shows.
+const ICONS: [&str; 7] = [
+    "camera-photo-symbolic",
+    "camera-switch-symbolic",
+    "camera-video-symbolic",
+    "emblem-system-symbolic",
+    "image-x-generic-symbolic",
+    "preferences-other-symbolic",
+    "weather-clear-night-symbolic",
+];
+
+/// Use the Adwaita icons, which GTK depends on, when the desktop's icon
+/// theme lacks one of ours. Omarchy's themes name a Yaru icon theme; where
+/// that is not installed GTK looks in hicolor alone, and the buttons show
+/// its "missing image" picture.
+pub fn ensure_icons(display: &gtk::gdk::Display) {
+    let icons = gtk::IconTheme::for_display(display);
+    let Some(missing) = ICONS.iter().find(|name| !icons.has_icon(name)) else {
+        return;
+    };
+    tracing::info!(theme = %icons.theme_name(), missing, "icon theme is incomplete; using Adwaita's icons");
+    gtk::Settings::for_display(display).set_gtk_icon_theme_name(Some("Adwaita"));
+}
+
 fn apply(provider: &gtk::CssProvider, theme_dir: &Path) {
     let style = adw::StyleManager::default();
     match Palette::load(theme_dir) {
