@@ -406,30 +406,55 @@ fn xrgb(image: &omacam_merge::RgbImage) -> Vec<u8> {
     data
 }
 
-/// The burst's raw frames as quads, if every frame has one and they match.
-fn raw_quads(
-    frames: &[omacam_core::controller::Picture],
-) -> Option<(Vec<omacam_merge::RawQuads>, (usize, usize))> {
-    let first = frames.first()?.frame.raw.as_ref()?;
-    let quads = frames
+/// Free what the merge won't use of a burst's frame: with a raw picture the
+/// processed one is never read, and a burst of those (four bytes a pixel) is
+/// the most memory a photo takes.
+pub fn slim_burst_frame(p: &mut omacam_core::controller::Picture) {
+    if p.frame.raw.is_some() {
+        p.frame.data = omacam_core::backend::FrameData::Memory(Vec::new());
+    }
+}
+
+/// A burst's raw frames as quads, and where their red sample sits.
+type RawBurst = (Vec<omacam_merge::RawQuads>, (usize, usize));
+
+/// The burst's raw frames as quads, each packed frame freed once it's
+/// unpacked. Frames without a raw picture like the first one's are left out;
+/// None when the burst has no raw pictures.
+fn raw_quads(frames: &mut Vec<omacam_core::controller::Picture>) -> Result<Option<RawBurst>> {
+    let Some((size, first_red)) = frames
         .iter()
-        .map(|p| {
-            let r = p.frame.raw.as_ref()?;
-            if r.size != first.size || r.first_red != first.first_red {
-                return None;
-            }
+        .find_map(|p| p.frame.raw.as_ref())
+        .map(|r| (r.size, r.first_red))
+    else {
+        return Ok(None);
+    };
+    let taken = frames.len();
+    frames.retain(|p| {
+        let raw = p.frame.raw.as_ref();
+        raw.is_some_and(|r| r.size == size && r.first_red == first_red)
+    });
+    if frames.len() < taken {
+        tracing::warn!(
+            "{} burst frames without a raw picture",
+            taken - frames.len()
+        );
+    }
+    let quads = frames
+        .iter_mut()
+        .filter_map(|p| p.frame.raw.as_mut())
+        .map(|r| {
+            let data = std::mem::take(&mut r.data);
             omacam_merge::RawQuads::from_csi2p10(
-                &r.data,
+                &data,
                 r.size.width as usize,
                 r.size.height as usize,
                 r.stride as usize,
             )
-            .map_err(|e| tracing::warn!("a raw burst frame: {e}"))
-            .ok()
+            .context("a raw burst frame")
         })
-        .collect::<Option<Vec<_>>>()?;
-    let fr = (first.first_red.0 as usize, first.first_red.1 as usize);
-    Some((quads, fr))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(Some((quads, (first_red.0 as usize, first_red.1 as usize))))
 }
 
 fn merge_params(hdr: bool) -> omacam_merge::MergeParams {
@@ -445,7 +470,7 @@ fn merge_burst_in_pool(
     hdr: bool,
 ) -> Result<omacam_core::controller::Picture> {
     let started = std::time::Instant::now();
-    if let Some((quads, first_red)) = raw_quads(&frames) {
+    if let Some((quads, first_red)) = raw_quads(&mut frames)? {
         let raw = frames[0].frame.raw.as_ref().expect("checked");
         let finish = omacam_merge::RawFinish {
             isp: raw_finish(&frames[0], raw),
@@ -456,10 +481,11 @@ fn merge_burst_in_pool(
             gain: 1.0,
         };
         let unpacked = started.elapsed();
-        let out = omacam_merge::merge_raw_burst(&quads, &finish, &merge_params(hdr))?;
+        let count = quads.len();
+        let out = omacam_merge::merge_raw_burst(quads, &finish, &merge_params(hdr))?;
         tracing::info!(
             "merged {} raw frames in {} ms ({} ms to unpack), reference {}, {:?}",
-            quads.len(),
+            count,
             started.elapsed().as_millis(),
             unpacked.as_millis(),
             out.reference,

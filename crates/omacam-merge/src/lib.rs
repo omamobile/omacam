@@ -173,9 +173,10 @@ pub fn merge_burst(frames: &[RgbImage], params: &MergeParams) -> Result<MergeOut
     })
 }
 
-/// Merge a raw burst and finish it as the ISP would.
+/// Merge a raw burst and finish it as the ISP would. Takes the frames, to
+/// free them before the finish needs its own memory.
 pub fn merge_raw_burst(
-    frames: &[RawQuads],
+    frames: Vec<RawQuads>,
     finish: &RawFinish,
     params: &MergeParams,
 ) -> Result<MergeOutput, MergeError> {
@@ -222,6 +223,7 @@ pub fn merge_raw_burst(
         &offsets,
         raw::MIN_NOISE_VAR,
     );
+    drop((frames, lumas));
     lap("merge");
     let rgb = raw::finish(&merged, w, h, &finish.isp, finish.first_red, finish.gain);
     drop(merged);
