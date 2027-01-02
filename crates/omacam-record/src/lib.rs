@@ -168,6 +168,33 @@ fn have(element: &str) -> bool {
     gst::ElementFactory::find(element).is_some()
 }
 
+/// The microphone. Without the caps PipeWire doesn't know that the stream
+/// wants sound, and connects it to nothing.
+const MICROPHONE: &str = "pipewiresrc ! audio/x-raw";
+
+/// How long a recording waits for the microphone before it goes on without
+/// sound.
+const MICROPHONE_WAIT: Duration = Duration::from_secs(2);
+
+/// Whether a live source starts within `wait`. With no microphone to
+/// connect to, `pipewiresrc` blocks its caller for 30 seconds, so the try
+/// runs on a thread of its own, which ends by itself after that.
+fn opens_within(source: &str, wait: Duration) -> bool {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let desc = format!("{source} ! fakesink async=false");
+    std::thread::spawn(move || {
+        let Ok(pipeline) = gst::parse::launch(&desc) else {
+            let _ = tx.send(false);
+            return;
+        };
+        let opened = pipeline.set_state(gst::State::Playing).is_ok();
+        // Closed again before the recording opens it.
+        let _ = pipeline.set_state(gst::State::Null);
+        let _ = tx.send(opened);
+    });
+    rx.recv_timeout(wait).unwrap_or(false)
+}
+
 /// Start GStreamer (once per process).
 pub fn init() -> Result<()> {
     gst::init()?;
@@ -483,7 +510,11 @@ impl Recorder {
         }
     }
 
-    fn start_with_audio(config: Config) -> Result<Recorder> {
+    fn start_with_audio(mut config: Config) -> Result<Recorder> {
+        if config.audio == Audio::PipeWire && !opens_within(MICROPHONE, MICROPHONE_WAIT) {
+            tracing::warn!("the microphone doesn't open: recording without sound");
+            config.audio = Audio::None;
+        }
         match Recorder::start_with(config.clone()) {
             Ok(r) => Ok(r),
             Err(e) if config.audio == Audio::PipeWire => {
@@ -1407,6 +1438,17 @@ mod tests {
             }
         }
         std::fs::remove_dir(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_source_that_fails_to_open_is_noticed() {
+        init().unwrap();
+        let wait = Duration::from_secs(10);
+        if have("audiotestsrc") {
+            assert!(opens_within("audiotestsrc is-live=true", wait));
+        }
+        assert!(!opens_within("filesrc location=/nonexistent/sound", wait));
+        assert!(!opens_within("no-such-element", wait));
     }
 
     #[test]
