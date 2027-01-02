@@ -291,6 +291,36 @@ struct Recording {
     recorder: omacam_record::Recorder,
     since: Instant,
     _gyro: Option<crate::sensors::gyro::Gyroscope>,
+    _awake: Option<KeepAwake>,
+}
+
+/// Keeps the screen on and unlocked for as long as it exists: nobody touches
+/// the phone while it records, and a locked session would stop the camera.
+struct KeepAwake {
+    app: gtk::Application,
+    cookie: u32,
+}
+
+impl KeepAwake {
+    fn new(window: &adw::ApplicationWindow, reason: &str) -> Option<Self> {
+        let app = window.application()?;
+        let cookie = app.inhibit(
+            Some(window),
+            gtk::ApplicationInhibitFlags::IDLE,
+            Some(reason),
+        );
+        if cookie == 0 {
+            tracing::warn!("the screen can't be kept on while recording");
+            return None;
+        }
+        Some(Self { app, cookie })
+    }
+}
+
+impl Drop for KeepAwake {
+    fn drop(&mut self) {
+        self.app.uninhibit(self.cookie);
+    }
 }
 
 /// One back camera a recording can take its frames from: its frames'
@@ -2430,6 +2460,7 @@ impl App {
                     recorder,
                     since: Instant::now(),
                     _gyro: gyro,
+                    _awake: KeepAwake::new(&self.window, "Recording a video"),
                 });
                 self.with_controller(|c| c.set_recording(true));
                 if self.settings.borrow().shutter_sound {
