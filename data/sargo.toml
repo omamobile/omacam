@@ -1,0 +1,35 @@
+# Lens table for the Google Pixel 3a (sargo, sdm670) running Omamobile,
+# in the same format as data/cheetah.toml, which explains every field.
+# Chosen when the device tree says google,sargo.
+#
+# preview: a size the software ISP shrinks the whole view to. Without it the
+#   preview runs at the full 12 MP, which the phone's GPU does at 4 frames a
+#   second. Not exactly half the sensor's size: that samples between two
+#   pixels and shows a checkerboard.
+# rotation: libcamera reports it from the device tree.
+# focal_length_35mm: left out, not measured.
+
+device = "sargo"
+max_zoom = 8.0
+
+[[lens]]
+role = "main"
+name = "Main"
+id = "/base/soc@0/cci@ac4a000/i2c-bus@0/camera@1a" # Sony IMX363
+zoom = 1.0
+f_number = 1.8
+preview = [1280, 960]
+coverage = [1.0, 1.0]
+still = [4024, 3024]
+autofocus = true
+
+[[lens]]
+role = "front"
+name = "Front"
+id = "/base/soc@0/cci@ac4a000/i2c-bus@1/camera@1a" # Sony IMX355
+zoom = 1.0
+f_number = 2.0
+preview = [1632, 1224]
+coverage = [1.0, 1.0]
+still = [3264, 2448]
+mirror = true

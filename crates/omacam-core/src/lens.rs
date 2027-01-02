@@ -213,6 +213,8 @@ pub const TEGU: &str = include_str!("../../../data/tegu.toml");
 
 /// The built-in table for the Pixel 9 Pro XL.
 pub const KOMODO: &str = include_str!("../../../data/komodo.toml");
+/// The built-in table for the Pixel 3a.
+pub const SARGO: &str = include_str!("../../../data/sargo.toml");
 
 /// Highest zoom when the table doesn't say.
 pub const DEFAULT_MAX_ZOOM: f64 = 8.0;
@@ -308,6 +310,10 @@ impl TableSpec {
         TableSpec::parse(KOMODO).expect("built-in lens table parses")
     }
 
+    pub fn sargo() -> TableSpec {
+        TableSpec::parse(SARGO).expect("built-in lens table parses")
+    }
+
     /// The built-in table for the device whose device-tree `compatible`
     /// strings are given (the Pixel 7 Pro's when none matches).
     pub fn builtin(compatible: &[&str]) -> TableSpec {
@@ -315,6 +321,8 @@ impl TableSpec {
             TableSpec::komodo()
         } else if compatible.contains(&"google,zumapro-tegu") {
             TableSpec::tegu()
+        } else if compatible.contains(&"google,sargo") {
+            TableSpec::sargo()
         } else {
             TableSpec::cheetah()
         }
@@ -565,6 +573,27 @@ mod tests {
         assert_eq!(only_main.lenses().len(), 1);
         assert!(only_main.by_role(Role::Ultrawide).is_none());
         assert!(spec.resolve(&[]).lenses().is_empty());
+    }
+
+    #[test]
+    fn sargo_table_matches_its_two_cameras() {
+        let cam = |bus: u32, location, rotation| CameraInfo {
+            id: format!("/base/soc@0/cci@ac4a000/i2c-bus@{bus}/camera@1a"),
+            location,
+            rotation,
+            autofocus: bus == 0,
+            ..CameraInfo::default()
+        };
+        let cams = [cam(0, Location::Back, 90), cam(1, Location::Front, 270)];
+        let t = TableSpec::builtin(&["google,sargo", "qcom,sdm670"]).resolve(&cams);
+        assert_eq!(t.lenses().len(), 2);
+        let main = &t.lenses()[t.by_role(Role::Main).unwrap()];
+        let front = &t.lenses()[t.by_role(Role::Front).unwrap()];
+        assert_eq!((&main.id, &front.id), (&cams[0].id, &cams[1].id));
+        assert_eq!((main.rotation, front.rotation), (90, 270));
+        assert_eq!(main.preview, Some(Size::new(1280, 960)));
+        assert_eq!(front.preview, Some(Size::new(1632, 1224)));
+        assert!(main.autofocus && !front.autofocus);
     }
 
     #[test]
