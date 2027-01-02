@@ -512,6 +512,7 @@ impl CaptureController {
         let State::BurstKeep {
             spec,
             kept,
+            deadline,
             first,
             seen,
             ..
@@ -521,6 +522,9 @@ impl CaptureController {
         };
         *kept += 1;
         if *kept < spec.frames {
+            // A busy phone takes its time over a burst: give up only when
+            // the frames stop coming.
+            *deadline = now + STILL_TIMEOUT;
             return Step::KeepBurst;
         }
         self.last_still = Some(StillReport {
@@ -918,6 +922,35 @@ mod tests {
             Step::Unlock
         );
         assert!(!c.is_busy());
+    }
+
+    #[test]
+    fn a_slow_burst_goes_on_until_its_frames_stop() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut c = CaptureController::new();
+        let spec = BurstSpec {
+            frames: 5,
+            ..BurstSpec::NIGHT
+        };
+        let frame = settled(20_000, 2.0);
+        c.begin(Mode::Burst(spec), false, Some(&frame), t0);
+        let mut target = None;
+        for _ in 0..=MIN_DISCARD {
+            if let Step::Apply(controls) = c.on_still_frame(&frame, t0) {
+                target = Some(controls);
+            }
+        }
+        let target = target.expect("the burst's exposure");
+        let frame = settled(target.exposure_us.unwrap(), target.analog_gain.unwrap());
+        // Four frames, four seconds apart: longer than one STILL_TIMEOUT.
+        for i in 1..=4 {
+            assert_eq!(c.tick(None, at(4 * i)), Step::Nothing);
+            assert_eq!(c.on_still_frame(&frame, at(4 * i)), Step::KeepBurst);
+        }
+        // The fifth never comes.
+        assert_eq!(c.tick(None, at(21)), Step::Nothing);
+        assert!(matches!(c.tick(None, at(22)), Step::Fail(_)));
     }
 
     #[test]

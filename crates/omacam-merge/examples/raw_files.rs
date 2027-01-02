@@ -136,7 +136,7 @@ fn main() {
             };
             let frames: Vec<RawQuads> = a[8..].iter().map(|p| quads(p)).collect();
             let t = Instant::now();
-            let out = merge_raw_burst(&frames, &fin, &mp).unwrap();
+            let out = merge_raw_burst(frames.clone(), &fin, &mp).unwrap();
             println!(
                 "{} frames in {:.2} s on {} threads, reference {}, weights {:?}, {:?}",
                 frames.len(),

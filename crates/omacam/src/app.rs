@@ -1178,7 +1178,8 @@ impl App {
                     }
                     self.save(*p)
                 }
-                Output::BurstFrame(p) => {
+                Output::BurstFrame(mut p) => {
+                    photo::slim_burst_frame(&mut p);
                     let mut burst = self.burst.borrow_mut();
                     if burst.is_empty() && self.settings.borrow().shutter_sound {
                         play_shutter_sound();
