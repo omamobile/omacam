@@ -450,6 +450,7 @@ fn round_button(icon: &str, tooltip: &str) -> gtk::Button {
 fn build(gtk_app: &adw::Application, cli: Cli) {
     let display = gdk::Display::default().expect("a display");
     let monitor = crate::theme::follow_omarchy_theme();
+    crate::theme::ensure_icons(&display);
     let css = gtk::CssProvider::new();
     css.load_from_string(CSS);
     gtk::style_context_add_provider_for_display(
