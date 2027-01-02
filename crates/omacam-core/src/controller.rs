@@ -1288,12 +1288,28 @@ impl Controller {
                 max_fps,
                 ..
             } => {
+                let asked = self.max_fps.contains_key(camera);
                 match max_fps {
                     Some(f) => {
                         self.max_fps.insert(camera.clone(), f);
                     }
                     None => {
                         self.max_fps.remove(camera);
+                    }
+                }
+                // The first start of a camera didn't know that it takes a
+                // frame duration: ask now. A sensor mode that runs at 120
+                // fps by default otherwise exposes for 8 ms at most, and the
+                // gain makes up for it with noise.
+                if !asked {
+                    if let Some(d) = self.frame_duration_for(camera, Purpose::Preview) {
+                        out.push(Output::Backend(Command::SetControls {
+                            generation,
+                            controls: crate::backend::Controls {
+                                frame_duration_us: Some(d),
+                                ..Default::default()
+                            },
+                        }));
                     }
                 }
                 self.focus.reset();
@@ -2283,6 +2299,36 @@ preview = [2016, 1512]
 "#,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn a_cameras_first_start_gets_its_frame_rate_too() {
+        let mut c = Controller::new(&spec(), &cameras(), Options::default());
+        let now = Instant::now();
+        let (generation, cam, _) = start_of(&c.resume(now));
+        let fast = |generation| {
+            let mut e = started(generation, &cam);
+            if let Event::Started { max_fps, .. } = &mut e {
+                *max_fps = Some(125.0);
+            }
+            e
+        };
+        let rate = |out: &[Output]| {
+            commands(out).iter().find_map(|c| match c {
+                Command::SetControls { controls, .. } => controls.frame_duration_us,
+                _ => None,
+            })
+        };
+        assert_eq!(rate(&c.on_event(fast(generation), now)), Some(33_333));
+        // Known from now on: the next start carries it itself.
+        assert_eq!(rate(&c.on_event(fast(generation), now)), None);
+        assert_eq!(
+            c.target(Purpose::Preview)
+                .unwrap()
+                .controls
+                .frame_duration_us,
+            Some(33_333)
+        );
     }
 
     fn still_request(out: &[Output]) -> StreamRequest {
